@@ -79,7 +79,8 @@ public final class CoolerBluetoothManager: NSObject {
 
     public var onPacketReceived: ((Data) -> Void)?
     public var onPeripheralConnected: ((_ identifier: UUID, _ name: String) -> Void)?
-    public var onPeripheralDisconnected: (() -> Void)?
+    public var onPeripheralDisconnected: ((_ userInitiated: Bool) -> Void)?
+    public var onBluetoothPoweredOn: (() -> Void)?
     public var onRSSIUpdated: ((Int) -> Void)?
 
     private var centralManager: CBCentralManager!
@@ -93,12 +94,14 @@ public final class CoolerBluetoothManager: NSObject {
     private var lastWriteDate: Date = .distantPast
     private var rssiTimer: Timer?
     private var handshakeTasks: [Task<Void, Never>] = []
+    private var connectTimeoutTask: Task<Void, Never>?
 
     private let serviceUUID = CBUUID(string: CoolerConstants.serviceUUIDString)
     private let writeUUID = CBUUID(string: CoolerConstants.writeCharacteristicUUIDString)
     private let readUUID = CBUUID(string: CoolerConstants.readCharacteristicUUIDString)
 
     private var pendingAutoConnectUUID: UUID?
+    private var userInitiatedDisconnect = false
 
     public override init() {
         super.init()
@@ -120,6 +123,13 @@ public final class CoolerBluetoothManager: NSObject {
             updatePhaseForBluetoothState(centralManager.state)
             return
         }
+
+        // Cancel any lingering half-open/offline connection attempt so a fresh scan can discover the device again.
+        if let active = activePeripheral, phase != .connected {
+            centralManager.cancelPeripheralConnection(active)
+            cleanupConnectionState()
+        }
+
         discoveredDevices.removeAll()
 
         let connected = centralManager.retrieveConnectedPeripherals(withServices: [serviceUUID])
@@ -142,25 +152,22 @@ public final class CoolerBluetoothManager: NSObject {
             }
         }
 
-        if let target = autoConnectUUID {
-            let known = centralManager.retrievePeripherals(withIdentifiers: [target])
-            if let p = known.first {
-                peripheralsByID[p.identifier] = p
-                log(.info, note: "尝试自动重连上次设备: \(p.name ?? target.uuidString)")
-                connect(to: p.identifier)
-                return
-            }
-        }
-
         phase = .scanning
         centralManager.scanForPeripherals(
             withServices: nil,
             options: [CBCentralManagerScanOptionAllowDuplicatesKey: true]
         )
-        log(.info, note: "开始扫描飞智散热器蓝牙设备")
+        if let autoConnectUUID {
+            log(.info, note: "开始扫描并等待自动重连上次设备 (\(autoConnectUUID.uuidString.prefix(8)))")
+        } else {
+            log(.info, note: "开始扫描飞智散热器蓝牙设备")
+        }
     }
 
-    public func stopScan() {
+    public func stopScan(clearAutoConnect: Bool = true) {
+        if clearAutoConnect {
+            pendingAutoConnectUUID = nil
+        }
         centralManager.stopScan()
         if case .scanning = phase {
             phase = .disconnected
@@ -168,21 +175,38 @@ public final class CoolerBluetoothManager: NSObject {
     }
 
     private func restartScan() {
-        stopScan()
-        startScan()
+        let target = pendingAutoConnectUUID
+        stopScan(clearAutoConnect: false)
+        startScan(autoConnectUUID: target)
     }
 
     public func connect(to deviceID: UUID) {
         guard let peripheral = peripheralsByID[deviceID] else { return }
+        userInitiatedDisconnect = false
+        pendingAutoConnectUUID = nil
         centralManager.stopScan()
+        connectTimeoutTask?.cancel()
         activePeripheral = peripheral
         peripheral.delegate = self
         phase = .connecting(peripheral.name ?? "Flydigi Cooler")
         log(.info, note: "正在连接 \(peripheral.name ?? deviceID.uuidString)...")
         centralManager.connect(peripheral, options: nil)
+
+        connectTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 8_000_000_000)
+            guard let self, !Task.isCancelled else { return }
+            guard self.phase != .connected, self.activePeripheral?.identifier == deviceID else { return }
+            self.log(.info, note: "连接超时，取消等待并准备重新扫描")
+            self.centralManager.cancelPeripheralConnection(peripheral)
+            self.cleanupConnectionState()
+            self.phase = .disconnected
+            self.onPeripheralDisconnected?(false)
+        }
     }
 
     public func disconnect() {
+        userInitiatedDisconnect = true
+        pendingAutoConnectUUID = nil
         cancelHandshakeAndTimers()
         writeQueue.removeAll()
         if let peripheral = activePeripheral {
@@ -190,7 +214,7 @@ public final class CoolerBluetoothManager: NSObject {
         }
         cleanupConnectionState()
         phase = .disconnected
-        onPeripheralDisconnected?()
+        onPeripheralDisconnected?(true)
     }
 
     public func enqueueWrite(_ data: Data, note: String = "") {
@@ -285,6 +309,8 @@ public final class CoolerBluetoothManager: NSObject {
     }
 
     private func cancelHandshakeAndTimers() {
+        connectTimeoutTask?.cancel()
+        connectTimeoutTask = nil
         for task in handshakeTasks { task.cancel() }
         handshakeTasks.removeAll()
         rssiTimer?.invalidate()
@@ -349,8 +375,12 @@ extension CoolerBluetoothManager: CBCentralManagerDelegate {
         Task { @MainActor in
             self.bluetoothState = state
             self.updatePhaseForBluetoothState(state)
-            if state == .poweredOn, let autoUUID = self.pendingAutoConnectUUID {
-                self.startScan(autoConnectUUID: autoUUID)
+            if state == .poweredOn {
+                if let autoUUID = self.pendingAutoConnectUUID {
+                    self.startScan(autoConnectUUID: autoUUID)
+                } else {
+                    self.onBluetoothPoweredOn?()
+                }
             }
         }
     }
@@ -369,9 +399,10 @@ extension CoolerBluetoothManager: CBCentralManagerDelegate {
 
         Task { @MainActor in
             self.peripheralsByID[pid] = peripheral
+            let isTargetAutoConnect = self.pendingAutoConnectUUID == pid
             let detectedModel = CoolerModel.fromBluetoothName(name)
             let isFlydigi = detectedModel != nil || (name?.localizedCaseInsensitiveContains("Flydigi") == true) || hasService
-            guard self.showAllBLEDevices || isFlydigi else { return }
+            guard self.showAllBLEDevices || isFlydigi || isTargetAutoConnect else { return }
 
             let displayName = name ?? "未知蓝牙设备 (\(pid.uuidString.prefix(6)))"
             self.upsertDiscovered(
@@ -380,11 +411,11 @@ extension CoolerBluetoothManager: CBCentralManagerDelegate {
                     name: displayName,
                     rssi: rssiVal == 127 ? -99 : rssiVal,
                     detectedModel: detectedModel,
-                    isFlydigiHardware: isFlydigi
+                    isFlydigiHardware: isFlydigi || isTargetAutoConnect
                 )
             )
 
-            if let target = self.pendingAutoConnectUUID, target == pid {
+            if isTargetAutoConnect {
                 self.pendingAutoConnectUUID = nil
                 self.connect(to: pid)
             }
@@ -409,10 +440,12 @@ extension CoolerBluetoothManager: CBCentralManagerDelegate {
     ) {
         let msg = error?.localizedDescription ?? "未知错误"
         Task { @MainActor in
+            let wasUserInitiated = self.userInitiatedDisconnect
+            self.userInitiatedDisconnect = false
             self.log(.info, note: "连接失败: \(msg)")
             self.cleanupConnectionState()
             self.phase = .disconnected
-            self.onPeripheralDisconnected?()
+            self.onPeripheralDisconnected?(wasUserInitiated)
         }
     }
 
@@ -423,10 +456,12 @@ extension CoolerBluetoothManager: CBCentralManagerDelegate {
     ) {
         let msg = error?.localizedDescription ?? "正常断开"
         Task { @MainActor in
+            let wasUserInitiated = self.userInitiatedDisconnect
+            self.userInitiatedDisconnect = false
             self.log(.info, note: "设备已断开: \(msg)")
             self.cleanupConnectionState()
             self.phase = .disconnected
-            self.onPeripheralDisconnected?()
+            self.onPeripheralDisconnected?(wasUserInitiated)
         }
     }
 }
@@ -482,6 +517,8 @@ extension CoolerBluetoothManager: CBPeripheralDelegate {
                 return
             }
             if isNotifying {
+                self.connectTimeoutTask?.cancel()
+                self.connectTimeoutTask = nil
                 self.phase = .connected
                 self.log(.info, note: "已订阅 0xFFE4 通知通道，同步设备状态...")
                 self.runPostConnectHandshake(for: peripheral)

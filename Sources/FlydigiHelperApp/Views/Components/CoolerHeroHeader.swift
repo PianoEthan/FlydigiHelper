@@ -65,8 +65,7 @@ struct CoolerHeroHeader: View {
                     .padding(.top, 2)
                 } else {
                     Button {
-                        viewModel.isScannerPresented = true
-                        viewModel.bluetooth.startScan()
+                        viewModel.openScanner()
                     } label: {
                         Label("搜索并连接飞智散热器", systemImage: "dot.radiowaves.left.and.right")
                     }

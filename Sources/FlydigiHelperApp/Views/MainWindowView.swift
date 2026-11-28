@@ -107,8 +107,7 @@ struct MainWindowView: View {
                     }
                 } else {
                     Button {
-                        viewModel.isScannerPresented = true
-                        viewModel.bluetooth.startScan()
+                        viewModel.openScanner()
                     } label: {
                         Label("连接散热器", systemImage: "dot.radiowaves.left.and.right")
                     }

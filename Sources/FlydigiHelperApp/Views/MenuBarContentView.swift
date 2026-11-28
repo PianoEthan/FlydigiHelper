@@ -140,8 +140,7 @@ struct MenuBarContentView: View {
                     Button("扫描连接") {
                         NSApp.activate(ignoringOtherApps: true)
                         openWindow(id: "main")
-                        viewModel.isScannerPresented = true
-                        viewModel.bluetooth.startScan()
+                        viewModel.openScanner()
                     }
                     .buttonStyle(.bordered)
                 }

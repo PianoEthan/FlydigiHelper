@@ -64,7 +64,7 @@ struct DeviceScannerSheet: View {
                     if viewModel.bluetooth.isScanning {
                         viewModel.bluetooth.stopScan()
                     } else {
-                        viewModel.bluetooth.startScan()
+                        viewModel.startScanWithAutoReconnectIfEnabled()
                     }
                 }
                 .buttonStyle(.borderedProminent)
@@ -140,6 +140,11 @@ struct DeviceScannerSheet: View {
         }
         .padding(20)
         .frame(width: 560)
+        .onChange(of: viewModel.bluetooth.isConnected) { _, connected in
+            if connected {
+                dismiss()
+            }
+        }
     }
 
     private var statusText: String {

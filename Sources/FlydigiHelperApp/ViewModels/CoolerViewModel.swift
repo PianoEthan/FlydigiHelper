@@ -132,7 +132,19 @@ public final class CoolerViewModel {
     }
 
     public var autoReconnectLastDevice: Bool {
-        didSet { UserDefaults.standard.set(autoReconnectLastDevice, forKey: Keys.autoReconnect) }
+        didSet {
+            UserDefaults.standard.set(autoReconnectLastDevice, forKey: Keys.autoReconnect)
+            if autoReconnectLastDevice {
+                if !bluetooth.isConnected, bluetooth.bluetoothState == .poweredOn {
+                    scheduleAutoReconnect(delayNanoseconds: 200_000_000)
+                }
+            } else {
+                autoReconnectTask?.cancel()
+                if bluetooth.isScanning {
+                    bluetooth.stopScan()
+                }
+            }
+        }
     }
 
     public var skipFreezeSafetyCountdown: Bool {
@@ -148,6 +160,7 @@ public final class CoolerViewModel {
     private var ledDebounceTask: Task<Void, Never>?
     private var curveDebounceTask: Task<Void, Never>?
     private var windDebounceTask: Task<Void, Never>?
+    private var autoReconnectTask: Task<Void, Never>?
 
     private struct CachedDeviceIdentity: Codable, Equatable {
         let modelRaw: String
@@ -272,6 +285,7 @@ public final class CoolerViewModel {
     private func wireBluetoothCallbacks() {
         bluetooth.onPeripheralConnected = { [weak self] id, name in
             guard let self else { return }
+            self.autoReconnectTask?.cancel()
             let cached = self.cachedIdentitiesByID[id.uuidString]
             let detectedModel = CoolerModel.fromBluetoothName(name) ?? cached?.model ?? .b9x
             let restoredName = (name == "Flydigi Cooler" ? cached?.deviceName : nil) ?? name
@@ -290,11 +304,23 @@ public final class CoolerViewModel {
             self.temperatureHistory.removeAll()
         }
 
-        bluetooth.onPeripheralDisconnected = { [weak self] in
+        bluetooth.onPeripheralDisconnected = { [weak self] userInitiated in
             guard let self else { return }
             self.state.fanRPM = 0
             self.state.lightState = false
             self.state.ledData = nil
+            if userInitiated {
+                self.autoReconnectTask?.cancel()
+            } else if self.autoReconnectLastDevice {
+                self.scheduleAutoReconnect(delayNanoseconds: 800_000_000)
+            }
+        }
+
+        bluetooth.onBluetoothPoweredOn = { [weak self] in
+            guard let self else { return }
+            if !self.bluetooth.isConnected, self.autoReconnectLastDevice, self.lastConnectedDeviceID != nil {
+                self.scheduleAutoReconnect(delayNanoseconds: 500_000_000)
+            }
         }
 
         bluetooth.onRSSIUpdated = { [weak self] rssi in
@@ -352,6 +378,31 @@ public final class CoolerViewModel {
     }
 
     // MARK: - Device Actions
+
+    public func openScanner() {
+        isScannerPresented = true
+        startScanWithAutoReconnectIfEnabled()
+    }
+
+    public func startScanWithAutoReconnectIfEnabled() {
+        autoReconnectTask?.cancel()
+        bluetooth.startScan(autoConnectUUID: autoReconnectLastDevice ? lastConnectedDeviceID : nil)
+    }
+
+    private func scheduleAutoReconnect(delayNanoseconds: UInt64) {
+        guard autoReconnectLastDevice, let targetID = lastConnectedDeviceID else { return }
+        autoReconnectTask?.cancel()
+        autoReconnectTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: delayNanoseconds)
+            guard let self, !Task.isCancelled else { return }
+            guard self.autoReconnectLastDevice,
+                  !self.bluetooth.isConnected,
+                  self.bluetooth.bluetoothState == .poweredOn else { return }
+            if case .connecting = self.bluetooth.phase { return }
+            if case .discoveringServices = self.bluetooth.phase { return }
+            self.bluetooth.startScan(autoConnectUUID: targetID)
+        }
+    }
 
     public func refreshDeviceInfo() {
         guard bluetooth.isConnected else { return }

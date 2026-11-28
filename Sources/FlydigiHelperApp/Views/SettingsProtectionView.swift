@@ -209,7 +209,7 @@ struct SettingsProtectionView: View {
                     .font(.caption)
                     .foregroundStyle(.orange)
             }
-            Toggle("启动时自动重连上次的散热器设备", isOn: $viewModel.autoReconnectLastDevice)
+            Toggle("自动重连上次的散热器设备（含启动与断电重启）", isOn: $viewModel.autoReconnectLastDevice)
             Toggle("开启超频结冰体验时跳过 7 秒安全倒计时", isOn: $viewModel.skipFreezeSafetyCountdown)
         }
         .padding(16)
